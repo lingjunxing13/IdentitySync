@@ -1,0 +1,14 @@
+node_modules/
+.output/
+.wxt/
+test-results/
+playwright-report/
+*.log
+.env
+.env.*
+*.pem
+*.key
+*.crx
+*.zip
+docs/REVIEW-WORKFLOW.md
+docs/RESTART-REVIEW.md
