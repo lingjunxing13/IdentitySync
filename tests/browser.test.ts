@@ -19,3 +19,8 @@ it('预览后切换标签页拒绝注入', async () => {
   await expect(fill({ adapter: adapters[0]!, tabId: 1, before: { name: '', bio: '', url: adapters[0]!.editUrl }, profileId: 'a', revision: 1, name: '新', bio: '' })).rejects.toThrow('切换');
   expect(executeScript).not.toHaveBeenCalled();
 });
+it('GitHub 仅提供手动入口，即使已获得临时权限也不注入', async () => {
+  query.mockResolvedValue([{ id: 12, url: 'https://github.com/settings/profile' }]);
+  await expect(detect()).rejects.toThrow('尚未支持');
+  expect(executeScript).not.toHaveBeenCalled();
+});

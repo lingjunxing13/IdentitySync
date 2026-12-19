@@ -16,17 +16,60 @@ await writeFile(path.join(extension, 'manifest.json'), JSON.stringify(manifest))
 let context;
 try {
   const channel = process.env.E2E_BROWSER ?? 'chromium';
-  context = await chromium.launchPersistentContext(path.join(temp, 'profile'), { channel, headless: true, args: [`--disable-extensions-except=${extension}`, `--load-extension=${extension}`] });
+  context = await chromium.launchPersistentContext(path.join(temp, 'profile'), { channel, headless: true, args: ['--host-resolver-rules=MAP github.com ~NOTFOUND', `--disable-extensions-except=${extension}`, `--load-extension=${extension}`] });
   const worker = context.serviceWorkers()[0] ?? await context.waitForEvent('serviceworker');
   const id = new URL(worker.url()).host;
   const panel = await context.newPage();
+  await mkdir('test-results', { recursive: true });
+  panel.setDefaultTimeout(6500);
+  await panel.setViewportSize({ width: 360, height: 820 });
   await panel.goto(`chrome-extension://${id}/sidepanel.html`);
   await panel.getByRole('button', { name: '新建档案' }).click();
   await panel.getByLabel('档案名称').fill('工作身份');
   await panel.getByLabel('昵称', { exact: true }).fill('林间行者');
   await panel.getByLabel('个人简介').fill('构建可靠的软件。');
-  const avatarData = await panel.evaluate(() => { const canvas = document.createElement('canvas'); canvas.width = canvas.height = 16; const ctx = canvas.getContext('2d'); ctx.fillStyle = '#305bc2'; ctx.fillRect(0, 0, 16, 16); return canvas.toDataURL().split(',')[1]; });
-  await panel.getByLabel('上传头像').setInputFiles({ name: 'avatar.png', mimeType: 'image/png', buffer: Buffer.from(avatarData, 'base64') });
+  const avatarData = await panel.evaluate(() => {
+    const canvas = document.createElement('canvas');
+    canvas.width = 320;
+    canvas.height = 160;
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#305bc2';
+    ctx.fillRect(0, 0, 160, 160);
+    ctx.fillStyle = '#268276';
+    ctx.fillRect(160, 0, 160, 160);
+    return canvas.toDataURL().split(',')[1];
+  });
+  const upload = () => panel.getByLabel('上传头像').setInputFiles({
+    name: 'avatar.png', mimeType: 'image/png', buffer: Buffer.from(avatarData, 'base64')
+  });
+  await panel.getByLabel('上传头像').setInputFiles({
+    name: 'invalid.png', mimeType: 'image/png', buffer: Buffer.from('not an image')
+  });
+  await panel.getByText('图片无法解码，请换一张图片。').waitFor();
+  await upload();
+  const frame = panel.locator('canvas');
+  await frame.waitFor();
+  assert.ok(await panel.getByRole('button', { name: '保存档案' }).isDisabled());
+  await panel.getByRole('slider').press('End');
+  await panel.getByText('400%').waitFor();
+  await panel.getByRole('button', { name: '重置' }).click();
+  await panel.getByText('100%').waitFor();
+  await panel.screenshot({ path: 'test-results/crop.png', fullPage: true });
+  await frame.scrollIntoViewIfNeeded();
+  const rect = await frame.boundingBox();
+  await panel.mouse.move(rect.x + rect.width * 0.85, rect.y + rect.height / 2);
+  await panel.mouse.down();
+  await panel.mouse.move(rect.x + rect.width * 0.15, rect.y + rect.height / 2, { steps: 6 });
+  await panel.mouse.up();
+  await panel.getByRole('button', { name: '应用裁剪' }).click();
+  await panel.getByRole('img', { name: '当前头像' }).waitFor();
+  await upload();
+  const sample = () => frame.evaluate(canvas => [...canvas.getContext('2d').getImageData(280, 180, 1, 1).data]);
+  assert.deepEqual(await sample(), [38, 130, 118, 255]);
+  await frame.press('Shift+ArrowRight');
+  await panel.waitForFunction(() => document.querySelector('canvas').getContext('2d').getImageData(280, 180, 1, 1).data[0] === 48);
+  assert.deepEqual(await sample(), [48, 91, 194, 255]);
+  await panel.getByRole('button', { name: '取消裁剪' }).click();
   await panel.getByRole('img', { name: '当前头像' }).waitFor();
   await panel.getByRole('button', { name: '保存档案' }).click();
   await panel.getByText('档案已保存到本地。').waitFor();
@@ -41,6 +84,64 @@ try {
   assert.equal(png.subarray(0, 8).toString('hex'), '89504e470d0a1a0a');
   assert.equal(png.readUInt32BE(16), 512);
   assert.equal(png.readUInt32BE(20), 512);
+  const pixel = await panel.evaluate(async data => {
+    const png = await (await fetch('data:image/png;base64,' + data)).blob();
+    const bitmap = await createImageBitmap(png);
+    const ctx = document.createElement('canvas').getContext('2d');
+    ctx.drawImage(bitmap, 0, 0);
+    bitmap.close();
+    return [...ctx.getImageData(30, 30, 1, 1).data];
+  }, png.toString('base64'));
+  assert.deepEqual(pixel, [38, 130, 118, 255]);
+
+  // A tab created via the extension API can navigate before Playwright routes attach.
+  // Capture the API arguments in this test panel before the browser opens any URL.
+  await panel.evaluate(() => {
+    window.openedTabs = [];
+    chrome.tabs.create = async options => { window.openedTabs.push(options); return { id: 42 }; };
+  });
+  await panel.getByRole('button', { name: '打开 GitHub 编辑页' }).click();
+  const manual = panel.getByLabel('GitHub 手动更新');
+  await manual.locator('summary').click();
+  const login = manual.getByLabel('已核对的 GitHub 用户名');
+  const record = manual.getByRole('button', { name: '确认记录到本机' });
+  const avatar = manual.getByRole('checkbox', { name: '头像' });
+  await login.fill('https://github.com/test-one');
+  assert.ok(await avatar.isDisabled());
+  await login.fill('@test-One');
+  await avatar.check();
+  await login.fill('test-two');
+  assert.ok(!await avatar.isChecked());
+  assert.ok(await record.isDisabled());
+  await avatar.check();
+  panel.once('dialog', dialog => dialog.dismiss());
+  await record.click();
+  assert.equal(await manual.locator('.receipt').count(), 0);
+  panel.once('dialog', dialog => dialog.accept());
+  await record.click();
+  await manual.getByText('@test-two').waitFor();
+  await login.fill('@Test-One');
+  await manual.getByRole('checkbox', { name: '昵称' }).check();
+  panel.once('dialog', dialog => dialog.accept());
+  await record.click();
+  await manual.getByText('@test-one').waitFor();
+  assert.deepEqual(await panel.evaluate(() => window.openedTabs), [{ url: 'https://github.com/settings/profile' }]);
+  await panel.reload();
+  await manual.getByText('@test-one').waitFor();
+  assert.equal(await manual.locator('.receipt').count(), 2);
+  assert.match(await manual.locator('.receipt').filter({ hasText: '@test-two' }).innerText(), /头像/);
+  assert.equal(await panel.evaluate(() => document.documentElement.scrollWidth), 360);
+  await panel.screenshot({ path: 'test-results/github.png', fullPage: true });
+  await manual.locator('summary').click();
+  await login.fill('TEST-TWO');
+  await manual.getByRole('checkbox', { name: '简介' }).check();
+  panel.once('dialog', dialog => dialog.accept());
+  await record.click();
+  await manual.locator('.receipt').filter({ hasText: '@test-two' }).filter({ hasText: '简介' }).waitFor();
+  assert.equal(await manual.locator('.receipt').count(), 2);
+  assert.equal(await manual.locator('.receipt').filter({ hasText: '头像' }).count(), 0);
+  await manual.locator('summary').click();
+  await panel.locator('.demo summary').click();
   const mock = await context.newPage(); await mock.goto('http://localhost:4173/profile/edit');
   await mock.bringToFront();
   await panel.getByRole('button', { name: '检测并预览' }).click();
@@ -68,14 +169,19 @@ try {
   await panel.getByRole('button', { name: '新建档案' }).click();
   await panel.getByLabel('档案名称').fill('生活身份');
   await panel.getByLabel('昵称', { exact: true }).fill('另一个我');
+  await panel.getByLabel('个人简介').fill('测'.repeat(161));
   await panel.getByRole('button', { name: '保存档案' }).click();
   await panel.getByRole('heading', { name: '另一个我' }).waitFor();
+  await manual.getByText(/限 160 字符/).waitFor();
+  assert.equal(await manual.locator('.receipt').count(), 0);
   await panel.getByLabel('当前身份').selectOption({ label: '工作身份' });
   await panel.getByRole('heading', { name: '林间行者' }).waitFor();
   await panel.getByRole('button', { name: '编辑资料' }).click();
   await panel.getByLabel('昵称', { exact: true }).fill('林间行者二号');
   await panel.getByRole('button', { name: '保存档案' }).click();
+  await panel.locator('.demo summary').click();
   await panel.getByText('档案已修改，需重新更新').waitFor();
+  assert.equal(await manual.getByText('旧版档案，需重新核对').count(), 2);
   await panel.getByLabel('当前身份').selectOption({ label: '生活身份' });
   panel.once('dialog', dialog => dialog.dismiss());
   await panel.getByRole('button', { name: '删除', exact: true }).click();
@@ -84,10 +190,9 @@ try {
   await panel.getByRole('button', { name: '删除', exact: true }).click();
   await panel.getByLabel('当前身份').selectOption({ label: '工作身份' });
   await panel.getByRole('heading', { name: '林间行者二号' }).waitFor();
-  await mkdir('test-results', { recursive: true });
   await panel.setViewportSize({ width: 390, height: 1000 });
   await panel.screenshot({ path: 'test-results/panel.png', fullPage: true });
-  console.log('PASS: production permissions; profile CRUD and persistence; avatar persistence/export; preview; fill without save; manual save; confirmation; stale preview and missing-field rejection; revision invalidation; deletion confirmation.');
+  console.log('PASS: production permissions; profile CRUD and persistence; crop/zoom/cancel and PNG pixels; intercepted GitHub link and per-account confirmations; preview; fill without save; manual save; confirmation; stale preview and missing-field rejection; revision invalidation; deletion confirmation.');
 } finally {
   await context?.close();
   const resolved = path.resolve(temp);
